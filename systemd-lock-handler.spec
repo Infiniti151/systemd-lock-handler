@@ -4,7 +4,7 @@
 %global target_go_ver 1.27.4
 
 Name:           systemd-lock-handler
-Version:        28
+Version:        29
 Release:        %autorelease
 Summary:        Systemd user service for lock/unlock events
 License:        ISC
@@ -132,6 +132,9 @@ echo "=*=*=*> Finished Install Phase - Moving to File Manifest <*=*=*="
 %systemd_user_postun %{name}.service
 
 %changelog
+* Wed Dec 02 2026 Infiniti151 <43163551+Infiniti151@users.noreply.github.com> - 29-1
+- Updated `coreos/go-systemd` from v22.7.0 to v22.8.0
+
 * Wed Nov 11 2026 Infiniti151 <43163551+Infiniti151@users.noreply.github.com> - 28-1
 - Upgraded Go compiler environment from 1.27.3 to 1.27.4
 

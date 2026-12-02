@@ -1,5 +1,8 @@
 # Changelog
 
+## [29] - 2026-12-02
+- Updated `coreos/go-systemd` from **v22.7.0** to **v22.8.0**
+
 ## [28] - 2026-11-11
 - Upgraded Go compiler environment from **1.27.3** to **1.27.4**
 
