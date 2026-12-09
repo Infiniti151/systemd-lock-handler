@@ -1,10 +1,10 @@
 %global debug_package %{nil}
 %global _find_debuginfo_dwz_opts %{nil}
 %global _build_id_links none
-%global target_go_ver 1.27.4
+%global target_go_ver 1.27.5
 
 Name:           systemd-lock-handler
-Version:        29
+Version:        30
 Release:        %autorelease
 Summary:        Systemd user service for lock/unlock events
 License:        ISC
@@ -132,6 +132,10 @@ echo "=*=*=*> Finished Install Phase - Moving to File Manifest <*=*=*="
 %systemd_user_postun %{name}.service
 
 %changelog
+* Wed Dec 09 2026 Infiniti151 <43163551+Infiniti151@users.noreply.github.com> - 30-1
+- Upgraded Go compiler environment from 1.27.4 to 1.27.5
+- Updated `x/sys` from v0.50.0 to v0.51.0
+
 * Wed Dec 02 2026 Infiniti151 <43163551+Infiniti151@users.noreply.github.com> - 29-1
 - Updated `coreos/go-systemd` from v22.7.0 to v22.8.0
 
