@@ -3,7 +3,7 @@
 %global _build_id_links none
 
 Name:           systemd-lock-handler
-Version:        30
+Version:        31
 Release:        %autorelease
 Summary:        Systemd user service for lock/unlock events
 License:        ISC
@@ -93,6 +93,14 @@ echo "=*=*=*> Finished Install Phase - Moving to File Manifest <*=*=*="
 %systemd_user_postun %{name}.service
 
 %changelog
+* Thu Dec 10 2026 Infiniti151 <43163551+Infiniti151@users.noreply.github.com> - 31-1
+- Added aarch64 binary, RPM and DEB release assets; binaries are now named `systemd-lock-handler-x86_64` and `systemd-lock-handler-aarch64`
+- Added `-strict-unlock` flag (default on): `unlock.target` no longer fires for the unlock after a suspend. Use `-strict-unlock=false` to turn this off
+- Fixed debouncing of repeated triggers
+- Fixed a data race in the resume cooldown
+- Fixed the screen lock state going stale when a lock event was ignored during suspend or resume
+- Refactored the event handling and expanded unit tests
+
 * Wed Dec 09 2026 Infiniti151 <43163551+Infiniti151@users.noreply.github.com> - 30-1
 - Upgraded Go compiler environment from 1.27.4 to 1.27.5
 - Updated `x/sys` from v0.50.0 to v0.51.0
