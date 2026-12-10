@@ -5,10 +5,10 @@ on:
     branches:
       - main
     paths:
-      - '**.go'
-      - '!go.mod'
-      - '!go.sum'
-      - '!Makefile'
+      - "**.go"
+      - "!go.mod"
+      - "!go.sum"
+      - "!Makefile"
   schedule:
     - cron: "0 2 * * *"
   workflow_dispatch:
@@ -281,7 +281,6 @@ jobs:
         env:
           RAW_BODY: ${{ needs.check-updates.outputs.release_body }}
           RELEASE_NUMBER: ${{ steps.release_number.outputs.release_number }}
-          TARGET_GO: ${{ needs.check-updates.outputs.latest_go || needs.check-updates.outputs.current_go }}
           CHLOG_NAME: ${{ steps.import-gpg.outputs.name }}
           CHLOG_EMAIL: ${{ steps.import-gpg.outputs.email }}
         run: |
@@ -292,9 +291,6 @@ jobs:
           CLEAN_BODY=$(echo "$EXPANDED_TEXT" | sed -e 's/\\//g' -e 's/\*//g')
 
           sed -i "s/^Version:[[:space:]]*.*/Version:        ${RELEASE_NUMBER}/" systemd-lock-handler.spec
-          if [ -n "$TARGET_GO" ]; then
-            sed -i "s/^%global target_go_ver.*/%global target_go_ver ${TARGET_GO}/" systemd-lock-handler.spec
-          fi
 
           cat <<EOF > changelog.tmp
           $CHLOG_HDR
@@ -344,9 +340,7 @@ jobs:
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4
         with:
           subject-path: |
-            out/*.rpm
-            out/*.deb
-            out/systemd-lock-handler
+            out/systemd-lock-handler-*
 
       - name: Create GitHub release
         uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3

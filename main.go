@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"os/user"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -15,26 +16,99 @@ import (
 	dbus "github.com/godbus/dbus/v5"
 )
 
-var lastTriggerTime time.Time
 var isSleeping atomic.Int32
-var resumeCooldown = time.Now()
+var suspendEvents atomic.Int64 // bumped on every suspend and resume
+var lastResume atomic.Pointer[time.Time]
+var triggers debouncer
+
+// Replaced by fakes in tests
+var (
+	startUnit = StartSystemdUserUnit
+	stopUnit  = StopSystemdUserUnit
+)
 var allTargets = []string{"lock.target", "unlock.target", "sleep.target", "wake.target"}
 
-const cooldown = 2 * time.Second
+const (
+	cooldown       = 2 * time.Second
+	resumeCooldown = 3 * time.Second
+)
+
+const login1Dest = "org.freedesktop.login1"
+
+const (
+	infoPrefix  = "<6>[OK]"
+	warnPrefix  = "<4>[!]"
+	errorPrefix = "<3>[ERROR]"
+)
+
+// debouncer suppresses repeats of the same target within the cooldown.
+// A different target (e.g. unlock right after lock) is always let through.
+type debouncer struct {
+	mu     sync.Mutex
+	target string
+	at     time.Time
+}
+
+func (d *debouncer) allow(target string, now time.Time) bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+
+	if target == d.target && now.Sub(d.at) < cooldown {
+		return false
+	}
+
+	d.target, d.at = target, now
+	return true
+}
+
+// markResume and inResumeCooldown are safe to call from different goroutines.
+func markResume() {
+	now := time.Now()
+	lastResume.Store(&now)
+}
+
+func inResumeCooldown() bool {
+	t := lastResume.Load()
+	return t != nil && time.Since(*t) < resumeCooldown
+}
+
+func formatLog(prefix string, message string, args ...interface{}) string {
+	return prefix + " " + fmt.Sprintf(message, args...)
+}
+
+func parseLockedHint(body []interface{}) (locked bool, ok bool) {
+	if len(body) < 2 {
+		return false, false
+	}
+
+	props, ok := body[1].(map[string]dbus.Variant)
+	if !ok {
+		return false, false
+	}
+
+	variant, exists := props["LockedHint"]
+	if !exists {
+		return false, false
+	}
+
+	locked, ok = variant.Value().(bool)
+	return locked, ok
+}
+
+func isActiveGraphical(sessionType string, active bool) bool {
+	return active && (sessionType == "wayland" || sessionType == "x11")
+}
 
 func info(message string, args ...interface{}) {
-	msg := fmt.Sprintf(message, args...)
-	fmt.Fprintf(os.Stdout, "<6>[OK] %s\n", msg)
+	fmt.Fprintln(os.Stdout, formatLog(infoPrefix, message, args...))
 }
 
 func warn(message string, args ...interface{}) {
-	msg := fmt.Sprintf(message, args...)
-	fmt.Fprintf(os.Stdout, "<4>[!] %s\n", msg)
+	fmt.Fprintln(os.Stdout, formatLog(warnPrefix, message, args...))
 }
 
 func errorLog(message string, args ...interface{}) {
-	msg := fmt.Sprintf(message, args...)
-	fmt.Fprintf(os.Stderr, "<3>[ERROR] %s\n", msg)
+	fmt.Fprintln(os.Stderr, formatLog(errorPrefix, message, args...))
 }
 
 func fatal(message string, args ...interface{}) {
@@ -43,30 +117,34 @@ func fatal(message string, args ...interface{}) {
 }
 
 func SafeTrigger(target string) error {
-	if !lastTriggerTime.IsZero() && time.Since(lastTriggerTime) < cooldown {
-		info("Debouncing: %s suppressed (too soon after last event)", target)
+	if !triggers.allow(target, time.Now()) {
+		info("Debouncing: %s suppressed (repeated too soon)", target)
 		return nil
 	}
 
-	lastTriggerTime = time.Now()
-	return StartSystemdUserUnit(target)
+	return TriggerExclusive(target)
 }
 
 func TriggerExclusive(targetToStart string) error {
 	info("Exclusive Trigger: Starting %s and stopping others", targetToStart)
 
-	// Stop all others
+	// Stop all others while the requested target starts
+	var wg sync.WaitGroup
+	defer wg.Wait()
+
 	for _, t := range allTargets {
 		if t != targetToStart {
+			wg.Add(1)
 			go func(unit string) {
-				if err := StopSystemdUserUnit(unit); err != nil {
+				defer wg.Done()
+				if err := stopUnit(unit); err != nil {
 					errorLog("Failed to stop %s: %v", unit, err)
 				}
 			}(t)
 		}
 	}
 
-	return StartSystemdUserUnit(targetToStart)
+	return startUnit(targetToStart)
 }
 
 func StartSystemdUserUnit(unitName string) error {
@@ -135,37 +213,54 @@ func ListenForSleep(triggerSleep bool, triggerWake bool) {
 	go func() {
 		for {
 			lock, _ := logind.Inhibit("sleep", "systemd-lock-handler", "Filter lock events", "delay")
+			release := func() { lock.Close() }
 
-			// SLEEP PHASE
-			if err := waitPrepareForSleep(c, true); err != nil {
+			if err := handleSleepCycle(c, triggerSleep, triggerWake, SafeTrigger, release); err != nil {
+				errorLog("Sleep Handler: Stopped: %v", err)
 				return
 			}
-
-			if triggerSleep {
-				isSleeping.Store(1)
-				info("Action: Suspending")
-				TriggerExclusive("sleep.target")
-			}
-
-			lock.Close()
-
-			// WAKE PHASE
-			if err := waitPrepareForSleep(c, false); err != nil {
-				return
-			}
-
-			if triggerWake {
-				info("Action: Resuming")
-				resumeCooldown = time.Now()
-				if err := TriggerExclusive("wake.target"); err != nil {
-					errorLog("Sleep Handler: Failed to trigger exclusive wake: %v", err)
-				}
-			}
-
-			isSleeping.Store(0)
-			info("Internal state: READY")
 		}
 	}()
+}
+
+// handleSleepCycle processes one suspend/resume cycle. release drops the sleep
+// inhibitor and is called exactly once.
+func handleSleepCycle(c <-chan *dbus.Signal, doSleep, doWake bool, trigger func(string) error, release func()) error {
+	// SLEEP PHASE
+	if err := waitPrepareForSleep(c, true); err != nil {
+		release()
+		return err
+	}
+	suspendEvents.Add(1)
+
+	if doSleep {
+		isSleeping.Store(1)
+		info("Action: Suspending")
+		if err := trigger("sleep.target"); err != nil {
+			errorLog("Sleep Handler: Failed to trigger sleep: %v", err)
+		}
+	}
+
+	release()
+
+	// WAKE PHASE
+	defer isSleeping.Store(0)
+
+	if err := waitPrepareForSleep(c, false); err != nil {
+		return err
+	}
+	suspendEvents.Add(1)
+
+	if doWake {
+		info("Action: Resuming")
+		markResume()
+		if err := trigger("wake.target"); err != nil {
+			errorLog("Sleep Handler: Failed to trigger exclusive wake: %v", err)
+		}
+	}
+
+	info("Internal state: READY")
+	return nil
 }
 
 func waitPrepareForSleep(c <-chan *dbus.Signal, want bool) error {
@@ -188,7 +283,46 @@ func waitPrepareForSleep(c <-chan *dbus.Signal, want bool) error {
 	return fmt.Errorf("signal channel closed")
 }
 
-func StartUnifiedMonitor(sessionPath dbus.ObjectPath, doLock bool, doUnlock bool) {
+// lockMonitor turns LockedHint changes into targets.
+type lockMonitor struct {
+	locked       bool
+	doLock       bool
+	doUnlock     bool
+	strictUnlock bool
+	lockedAt     int64 // suspendEvents when last locked, -1 if that lock was ignored
+}
+
+// next records the new state, even when the event is ignored, and returns the
+// target to trigger, or "" for none.
+func (m *lockMonitor) next(locked, sleeping, coolingDown bool, suspends int64) string {
+	if locked == m.locked {
+		return ""
+	}
+	m.locked = locked
+
+	if locked {
+		m.lockedAt = suspends
+		if sleeping || coolingDown {
+			m.lockedAt = -1
+		}
+	}
+
+	switch {
+	case sleeping:
+		info("Monitor: Ignoring LockedHint (System state is BUSY)")
+	case coolingDown:
+		info("Monitor: Ignoring LockedHint (Within resume cooldown)")
+	case locked && m.doLock:
+		return "lock.target"
+	case !locked && m.strictUnlock && m.lockedAt != suspends:
+		info("Monitor: Ignoring unlock (Suspend/resume since the screen locked)")
+	case !locked && m.doUnlock:
+		return "unlock.target"
+	}
+	return ""
+}
+
+func StartUnifiedMonitor(sessionPath dbus.ObjectPath, doLock, doUnlock, strictUnlock bool) {
 	go func() {
 		conn, err := dbus.ConnectSystemBus()
 		if err != nil {
@@ -210,56 +344,56 @@ func StartUnifiedMonitor(sessionPath dbus.ObjectPath, doLock bool, doUnlock bool
 		c := make(chan *dbus.Signal, 10)
 		conn.Signal(c)
 
-		var lastLocked bool
-		variant, err := conn.Object("org.freedesktop.login1", sessionPath).GetProperty("org.freedesktop.login1.Session.LockedHint")
+		monitor := lockMonitor{doLock: doLock, doUnlock: doUnlock, strictUnlock: strictUnlock}
+		variant, err := conn.Object(login1Dest, sessionPath).GetProperty("org.freedesktop.login1.Session.LockedHint")
 		if err == nil {
-			lastLocked, _ = variant.Value().(bool)
+			monitor.locked, _ = variant.Value().(bool)
 		}
 
 		info("Session Monitor: Watching LockedHint for %s", sessionPath)
 
 		for v := range c {
-			if len(v.Body) < 2 {
-				continue
-			}
-			props, ok := v.Body[1].(map[string]dbus.Variant)
+			isLocked, ok := parseLockedHint(v.Body)
 			if !ok {
 				continue
 			}
 
-			if variant, exists := props["LockedHint"]; exists {
-				isLocked, ok := variant.Value().(bool)
+			target := monitor.next(isLocked, isSleeping.Load() == 1, inResumeCooldown(), suspendEvents.Load())
+			if target == "" {
+				continue
+			}
 
-				if !ok || isLocked == lastLocked {
-					continue
-				}
-
-				if isSleeping.Load() == 1 {
-					info("Monitor: Ignoring LockedHint (System state is BUSY)")
-					continue
-				}
-
-				if time.Since(resumeCooldown) < 3*time.Second {
-					info("Monitor: Ignoring LockedHint (Within resume cooldown)")
-					continue
-				}
-
-				lastLocked = isLocked
-
-				if isLocked && doLock {
-					info("Action: Locking")
-					if err := TriggerExclusive("lock.target"); err != nil {
-						errorLog("Monitor: Failed to lock: %v", err)
-					}
-				} else if !isLocked && doUnlock {
-					info("Action: Unlocking")
-					if err := TriggerExclusive("unlock.target"); err != nil {
-						errorLog("Monitor: Failed to unlock: %v", err)
-					}
-				}
+			info("Action: Triggering %s", target)
+			if err := SafeTrigger(target); err != nil {
+				errorLog("Monitor: Failed to trigger %s: %v", target, err)
 			}
 		}
 	}()
+}
+
+// findSession returns the user's first active graphical session and its type.
+func findSession(sessions [][]interface{}, username string, props func(dbus.ObjectPath) (string, bool, error)) (dbus.ObjectPath, string) {
+	for _, s := range sessions {
+		if len(s) < 5 {
+			continue
+		}
+
+		name, _ := s[2].(string)
+		path, _ := s[4].(dbus.ObjectPath)
+		if name != username {
+			continue
+		}
+
+		sType, active, err := props(path)
+		if err != nil {
+			continue
+		}
+
+		if isActiveGraphical(sType, active) {
+			return path, sType
+		}
+	}
+	return "", ""
 }
 
 func GetActiveGraphicalSession(u *user.User) dbus.ObjectPath {
@@ -271,7 +405,7 @@ func GetActiveGraphicalSession(u *user.User) dbus.ObjectPath {
 	defer conn.Close()
 
 	var sessions [][]interface{}
-	err = conn.Object("org.freedesktop.login1", "/org/freedesktop/login1").Call(
+	err = conn.Object(login1Dest, "/org/freedesktop/login1").Call(
 		"org.freedesktop.login1.Manager.ListSessions", 0,
 	).Store(&sessions)
 
@@ -280,39 +414,31 @@ func GetActiveGraphicalSession(u *user.User) dbus.ObjectPath {
 		return ""
 	}
 
-	for _, s := range sessions {
-		if len(s) < 5 {
-			continue
+	path, sType := findSession(sessions, u.Username, func(p dbus.ObjectPath) (string, bool, error) {
+		obj := conn.Object(login1Dest, p)
+
+		vType, err := obj.GetProperty("org.freedesktop.login1.Session.Type")
+		if err != nil {
+			return "", false, err
 		}
 
-		username, _ := s[2].(string)
-		path, _ := s[4].(dbus.ObjectPath)
-
-		if username == u.Username {
-			obj := conn.Object("org.freedesktop.login1", path)
-
-			vType, err := obj.GetProperty("org.freedesktop.login1.Session.Type")
-			if err != nil {
-				continue
-			}
-
-			vActive, err := obj.GetProperty("org.freedesktop.login1.Session.Active")
-			if err != nil {
-				continue
-			}
-
-			sType, _ := vType.Value().(string)
-			sActive, _ := vActive.Value().(bool)
-
-			if (sType == "wayland" || sType == "x11") && sActive {
-				info("Session Finder: Found active %s session for %s", sType, username)
-				return path
-			}
+		vActive, err := obj.GetProperty("org.freedesktop.login1.Session.Active")
+		if err != nil {
+			return "", false, err
 		}
+
+		sType, _ := vType.Value().(string)
+		active, _ := vActive.Value().(bool)
+		return sType, active, nil
+	})
+
+	if path == "" {
+		warn("Session Finder: No active graphical session found for user %s", u.Username)
+		return ""
 	}
 
-	warn("Session Finder: No active graphical session found for user %s", u.Username)
-	return ""
+	info("Session Finder: Found active %s session for %s", sType, u.Username)
+	return path
 }
 
 func main() {
@@ -320,6 +446,7 @@ func main() {
 	handleWake := flag.Bool("wake", true, "User-level resume detection (wake.target)")
 	handleLock := flag.Bool("lock", true, "Lock detection (lock.target)")
 	handleUnlock := flag.Bool("unlock", true, "Unlock detection (unlock.target)")
+	strictUnlock := flag.Bool("strict-unlock", true, "Skip unlock.target for the unlock that follows a suspend/resume")
 
 	flag.Usage = func() {
 		fmt.Fprintf(os.Stderr, "Usage of %s:\n", os.Args[0])
@@ -328,6 +455,9 @@ func main() {
 		flag.PrintDefaults()
 	}
 	flag.Parse()
+
+	// Ignore LockedHint changes during the first few seconds after startup
+	markResume()
 
 	configs := []struct {
 		name         string
@@ -338,6 +468,7 @@ func main() {
 		{"Wake detection", *handleWake, true},
 		{"Lock detection", *handleLock, true},
 		{"Unlock detection", *handleUnlock, true},
+		{"Strict unlock", *strictUnlock, true},
 	}
 
 	for _, cfg := range configs {
@@ -363,12 +494,13 @@ func main() {
 		fatal("No active graphical session found for user %s", currUser.Username)
 	}
 
-	if *handleSleep || *handleWake {
+	// Strict unlock needs to see suspends even if both targets are disabled
+	if *handleSleep || *handleWake || *strictUnlock {
 		ListenForSleep(*handleSleep, *handleWake)
 	}
 
 	if *handleLock || *handleUnlock {
-		StartUnifiedMonitor(sessionPath, *handleLock, *handleUnlock)
+		StartUnifiedMonitor(sessionPath, *handleLock, *handleUnlock, *strictUnlock)
 	}
 
 	info("Initialization complete. Running for user: %s", currUser.Username)

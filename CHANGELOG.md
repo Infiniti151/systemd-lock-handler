@@ -1,5 +1,13 @@
 # Changelog
 
+## [31] - 2026-12-10
+- Added aarch64 binary, RPM and DEB release assets; binaries are now named `systemd-lock-handler-x86_64` and `systemd-lock-handler-aarch64`
+- Added `-strict-unlock` flag (default on): `unlock.target` no longer fires for the unlock after a suspend. Use `-strict-unlock=false` to turn this off
+- Fixed debouncing of repeated triggers
+- Fixed a data race in the resume cooldown
+- Fixed the screen lock state going stale when a lock event was ignored during suspend or resume
+- Refactored the event handling and expanded unit tests
+
 ## [30] - 2026-12-09
 - Upgraded Go compiler environment from **1.27.4** to **1.27.5**
 - Updated `x/sys` from **v0.50.0** to **v0.51.0**

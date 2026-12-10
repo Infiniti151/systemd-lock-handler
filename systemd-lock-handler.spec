@@ -1,7 +1,6 @@
 %global debug_package %{nil}
 %global _find_debuginfo_dwz_opts %{nil}
 %global _build_id_links none
-%global target_go_ver 1.27.5
 
 Name:           systemd-lock-handler
 Version:        30
@@ -15,6 +14,9 @@ Source0:        %{url}/archive/v%{version}.tar.gz
 
 BuildRequires:  systemd-rpm-macros
 BuildRequires:  curl
+BuildRequires:  file
+
+ExclusiveArch:  x86_64 aarch64
 
 %description
 A systemd user service to handle lock/unlock events.
@@ -24,70 +26,29 @@ A systemd user service to handle lock/unlock events.
 echo "=== Extracted Source Tarball ==="
 
 %ifarch x86_64
-echo "=== Fetching Pre-built x64 Binary from GitHub Releases ==="
-curl -sL "%{url}/releases/download/v%{version}/%{name}" -o %{name}
+%global elf_pattern ELF.*x86-64
+%else
+%global elf_pattern ELF.*ARM aarch64
+%endif
 
-if ! file %{name} | grep -q "ELF.*x86-64"; then
-    echo "ERROR: Downloaded file is not a valid x86_64 ELF binary!"
-    cat %{name}
+echo "=== Fetching Pre-built %{_target_cpu} Binary from GitHub Releases ==="
+curl -fsSL "%{url}/releases/download/v%{version}/%{name}-%{_target_cpu}" -o %{name}
+
+if ! file %{name} | grep -q "%{elf_pattern}"; then
+    echo "ERROR: Downloaded file is not a valid %{_target_cpu} ELF binary!"
+    file %{name}
     exit 1
 fi
 chmod +x %{name}
 
-%else
-echo "=== Fetching Go version %{target_go_ver} for ARM64 ==="
-mkdir -p ./go-home
-curl -sL "https://go.dev/dl/go%{target_go_ver}.linux-arm64.tar.gz" -o go-arm64.tar.gz
-tar -C ./go-home -xf go-arm64.tar.gz
-echo "=== Extracted Go Tarball ==="
-%endif
-
 %build
 echo "=*=*=*> Running Build Phase <*=*=*="
-
-%ifarch x86_64
-echo "=== Skipping Compilation for x86_64 (Using GitHub Release Asset) ==="
-
-%else
-echo "=== Compiling from Source for %{_arch} ==="
-GO_BIN=$(pwd)/go-home/go/bin/go
-
-if [ ! -x "$GO_BIN" ]; then
-    echo "ERROR: Custom Go compiler not found at $GO_BIN"
-    exit 1
-fi
-
-echo "=== Go version: $($GO_BIN version) ==="
-
-export GOTOOLCHAIN=local
-export CGO_ENABLED=0
-
-echo "=== Go environment ==="
-$GO_BIN env
-
-echo "=== Building %{name} ==="
-
-$GO_BIN build -ldflags '-s -w' -o %{name} main.go
-%endif
-
 sed "s|{{BIN_PATH}}|%{_bindir}/%{name}|g" dist/%{name}.service > dist/%{name}.service.ready
 
 %check
 echo "=*=*=*> Running Check Phase <*=*=*="
-%ifarch x86_64
-echo "=== Verifying downloaded x86_64 binary execution ==="
-./%{name} --help || true
-%else
-GO_BIN=$(pwd)/go-home/go/bin/go
-export GOTOOLCHAIN=local
-export CGO_ENABLED=0
-
-echo "=== Package List ==="
-$GO_BIN list .
-
-echo "=== Running Tests ==="
-$GO_BIN test -v .
-%endif
+echo "=== Verifying downloaded %{_target_cpu} binary execution ==="
+./%{name} --help
 
 %install
 echo "=*=*=*> Running Install Phase <*=*=*="
@@ -227,4 +188,3 @@ echo "=*=*=*> Finished Install Phase - Moving to File Manifest <*=*=*="
 
 * Sun Mar 01 2026 Infiniti151 <43163551+Infiniti151@users.noreply.github.com> - 1-1
 - Initial release
-

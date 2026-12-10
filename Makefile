@@ -104,39 +104,55 @@ update-binary: build
 	sudo -u $(ACTUAL_USER) $(USER_BUS) systemctl --user reset-failed ${NAME}.service || true
 	@printf "$(GREEN)=== Binary update complete. ===$(NC)\n"
 
+# CI-only: cross-compile one binary per architecture
+release-binaries: test clean
+	@printf "$(CYAN)=== Cross-compiling ${NAME}... ===$(NC)\n"
+	@mkdir -p $(OUT_DIR)
+	GOOS=linux GOARCH=amd64 go build -ldflags '-s -w' -o $(OUT_DIR)/$(NAME)-x86_64
+	GOOS=linux GOARCH=arm64 go build -ldflags '-s -w' -o $(OUT_DIR)/$(NAME)-aarch64
+
 # CI-optimized packaging
-fpm-packages: build stage
+fpm-packages: release-binaries stage
 	@printf "$(CYAN)=== Packaging version ${VERSION}... ===$(NC)\n"
-	for type in rpm deb; do \
-		fpm -s dir -t $$type \
-			-n ${NAME} \
-			-v ${VERSION} \
-			--prefix / \
-			--license ${LICENSE} \
-			--maintainer ${MAINTAINER} \
-			--url ${URL} \
-			--description ${DESCRIPTION} \
-			--package ${OUT_DIR}/${NAME}-v${VERSION}.$$type \
-			${OUT_DIR}/${NAME}=$(REL_BIN_DIR)/${NAME} \
-			${DIST_DIR}/${NAME}.service.ready=$(REL_UNIT_DIR)/${NAME}.service \
-			${DIST_DIR}/lock.target=$(REL_UNIT_DIR)/lock.target \
-			${DIST_DIR}/unlock.target=$(REL_UNIT_DIR)/unlock.target \
-			${DIST_DIR}/sleep.target=$(REL_UNIT_DIR)/sleep.target \
-			${DIST_DIR}/wake.target=$(REL_UNIT_DIR)/wake.target; \
+	@set -e; for arch in x86_64 aarch64; do \
+		deb_arch=amd64; \
+		if [ $$arch = aarch64 ]; then deb_arch=arm64; fi; \
+		for type in rpm deb; do \
+			if [ $$type = rpm ]; then pkg_arch=$$arch; extra="--rpm-os linux"; \
+			else pkg_arch=$$deb_arch; extra=""; fi; \
+			fpm -s dir -t $$type $$extra \
+				-a $$pkg_arch \
+				-n ${NAME} \
+				-v ${VERSION} \
+				--prefix / \
+				--license ${LICENSE} \
+				--maintainer ${MAINTAINER} \
+				--url ${URL} \
+				--description ${DESCRIPTION} \
+				--package ${OUT_DIR}/${NAME}-v${VERSION}.$$pkg_arch.$$type \
+				${OUT_DIR}/${NAME}-$$arch=$(REL_BIN_DIR)/${NAME} \
+				${DIST_DIR}/${NAME}.service.ready=$(REL_UNIT_DIR)/${NAME}.service \
+				${DIST_DIR}/lock.target=$(REL_UNIT_DIR)/lock.target \
+				${DIST_DIR}/unlock.target=$(REL_UNIT_DIR)/unlock.target \
+				${DIST_DIR}/sleep.target=$(REL_UNIT_DIR)/sleep.target \
+				${DIST_DIR}/wake.target=$(REL_UNIT_DIR)/wake.target; \
+		done; \
 	done
 	@printf "$(GREEN)=== Packaging complete. ===$(NC)\n"
 
 sign:
-	@printf "$(CYAN)=== Signing RPM package... ===$(NC)\n"
-	rpmsign --addsign ${OUT_DIR}/${NAME}-v${VERSION}.rpm
+	@printf "$(CYAN)=== Signing RPM packages... ===$(NC)\n"
+	rpmsign --addsign $(OUT_DIR)/*.rpm
 
-	@printf "$(CYAN)=== Signing Deb package... ===$(NC)\n"
-	debsigs --sign=origin --default-key="$(GPG_IDENTITY)" ${OUT_DIR}/${NAME}-v${VERSION}.deb
+	@printf "$(CYAN)=== Signing Deb packages... ===$(NC)\n"
+	@set -e; for deb in $(OUT_DIR)/*.deb; do \
+		debsigs --sign=origin --default-key="$(GPG_IDENTITY)" $$deb; \
+	done
 
 checksums:
 	@printf "$(CYAN)=== Generating SHA256 checksums... ===$(NC)\n"
-	sha256sum $(OUT_DIR)/$(NAME)-v$(VERSION).* | \
-	gpg --batch --yes --clearsign --digest-algo SHA256 --output $(OUT_DIR)/hashes.sha256.asc
+	cd $(OUT_DIR) && sha256sum $(NAME)-* | \
+	gpg --batch --yes --clearsign --digest-algo SHA256 --output hashes.sha256.asc
 
 publickey:
 	@printf "$(CYAN)=== Exporting GPG public key... ===$(NC)\n"
@@ -151,4 +167,4 @@ clean:
 	rm -rf $(OUT_DIR) $(DIST_DIR)/*.ready
 	@printf "$(GREEN)=== Clean complete. ===$(NC)\n"
 
-.PHONY: all test build stage install uninstall update update-binary fpm-packages sign checksums publickey release clean
+.PHONY: all test build stage install uninstall update update-binary release-binaries fpm-packages sign checksums publickey release clean
